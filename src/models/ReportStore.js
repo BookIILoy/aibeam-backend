@@ -1,17 +1,15 @@
 'use strict';
 
-const Database = require('better-sqlite3');
-const path     = require('path');
-const fs       = require('fs');
+const { createClient } = require('@libsql/client');
 
-const DATA_DIR     = path.join(__dirname, '../../data');
-const DB_PATH      = process.env.DB_PATH || path.join(DATA_DIR, 'reports.db');
-const MAX_DB_BYTES = parseInt(process.env.MAX_DB_BYTES || String(150 * 1024 * 1024), 10);
+const MAX_REPORTS = parseInt(process.env.MAX_REPORTS || '5000', 10);
 
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+const db = createClient({
+  url:       process.env.TURSO_DATABASE_URL || 'file:data/reports.db',
+  authToken: process.env.TURSO_AUTH_TOKEN,
+});
 
-const db = new Database(DB_PATH);
-db.exec(`
+const initPromise = db.execute(`
   CREATE TABLE IF NOT EXISTS reports (
     id         TEXT    PRIMARY KEY,
     data       TEXT    NOT NULL,
@@ -21,80 +19,69 @@ db.exec(`
   )
 `);
 
-// Migrations — ignore errors if column already exists
-try { db.exec(`ALTER TABLE reports ADD COLUMN guild_id   TEXT    NOT NULL DEFAULT ''`); } catch {}
-try { db.exec(`ALTER TABLE reports ADD COLUMN name       TEXT    NOT NULL DEFAULT ''`); } catch {}
-try { db.exec(`ALTER TABLE reports ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0`);  } catch {}
-// Backfill created_at from expires_at for rows created before this migration
-try { db.exec(`UPDATE reports SET created_at = expires_at - ${24 * 60 * 60 * 1000} WHERE created_at = 0`); } catch {}
+async function pruneIfNeeded() {
+  const result = await db.execute('SELECT COUNT(*) AS count FROM reports');
+  const total  = Number(result.rows[0].count);
+  if (total < MAX_REPORTS) return;
 
-const stmtInsert = db.prepare(
-  'INSERT INTO reports (id, data, created_at, guild_id, name) VALUES (?, ?, ?, ?, ?)'
-);
-const stmtGet    = db.prepare('SELECT data FROM reports WHERE id = ?');
-const stmtCount  = db.prepare('SELECT COUNT(*) AS count FROM reports');
-const stmtList   = db.prepare(`
-  SELECT id, name, created_at
-  FROM   reports
-  WHERE  guild_id = ?
-  ORDER  BY created_at DESC
-  LIMIT  ? OFFSET ?
-`);
-const stmtListCount = db.prepare(
-  'SELECT COUNT(*) AS count FROM reports WHERE guild_id = ?'
-);
-const stmtPruneOldestHalf = db.prepare(
-  'DELETE FROM reports WHERE id IN (SELECT id FROM reports ORDER BY created_at ASC LIMIT ?)'
-);
-
-function pruneIfNeeded() {
-  let size;
-  try { size = fs.statSync(DB_PATH).size; } catch { return; }
-  if (size < MAX_DB_BYTES) return;
-
-  const total    = stmtCount.get().count;
   const toDelete = Math.ceil(total / 2);
-  if (toDelete < 1) return;
-
-  stmtPruneOldestHalf.run(toDelete);
-  db.exec('VACUUM');
-  console.log(
-    `[ReportStore] pruned ${toDelete} oldest reports ` +
-    `(DB was ${(size / 1024 / 1024).toFixed(1)} MB / limit ${(MAX_DB_BYTES / 1024 / 1024).toFixed(0)} MB)`
-  );
+  await db.execute({
+    sql:  'DELETE FROM reports WHERE id IN (SELECT id FROM reports ORDER BY created_at ASC LIMIT ?)',
+    args: [toDelete],
+  });
+  console.log(`[ReportStore] pruned ${toDelete} oldest reports (was ${total} / limit ${MAX_REPORTS})`);
 }
 
 class ReportStore {
-  save(data, guildId = '', name = '') {
-    pruneIfNeeded();
+  async save(data, guildId = '', name = '') {
+    await initPromise;
+    await pruneIfNeeded();
     const id = crypto.randomUUID();
-    stmtInsert.run(id, JSON.stringify(data), Date.now(), guildId, name);
+    await db.execute({
+      sql:  'INSERT INTO reports (id, data, created_at, guild_id, name) VALUES (?, ?, ?, ?, ?)',
+      args: [id, JSON.stringify(data), Date.now(), guildId, name],
+    });
     console.log(`[ReportStore] saved ${id} guild:${guildId || 'none'}`);
     return id;
   }
 
-  list(guildId, limit = 10, offset = 0, frontendUrl = '') {
-    const rows  = stmtList.all(guildId, limit, offset);
-    const total = stmtListCount.get(guildId).count;
+  async list(guildId, limit = 10, offset = 0, frontendUrl = '') {
+    await initPromise;
+    const [rows, countResult] = await Promise.all([
+      db.execute({
+        sql:  'SELECT id, name, created_at FROM reports WHERE guild_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+        args: [guildId, limit, offset],
+      }),
+      db.execute({
+        sql:  'SELECT COUNT(*) AS count FROM reports WHERE guild_id = ?',
+        args: [guildId],
+      }),
+    ]);
     return {
-      data: rows.map(r => ({
+      data: rows.rows.map(r => ({
         id:         r.id,
         name:       r.name,
         created_at: r.created_at,
         url:        `${frontendUrl}/report/${r.id}`,
       })),
-      total,
+      total: Number(countResult.rows[0].count),
     };
   }
 
-  get(id) {
-    const row = stmtGet.get(id);
-    if (!row) return null;
-    return JSON.parse(row.data);
+  async get(id) {
+    await initPromise;
+    const result = await db.execute({
+      sql:  'SELECT data FROM reports WHERE id = ?',
+      args: [id],
+    });
+    if (!result.rows.length) return null;
+    return JSON.parse(result.rows[0].data);
   }
 
-  count() {
-    return stmtCount.get().count;
+  async count() {
+    await initPromise;
+    const result = await db.execute('SELECT COUNT(*) AS count FROM reports');
+    return Number(result.rows[0].count);
   }
 }
 
