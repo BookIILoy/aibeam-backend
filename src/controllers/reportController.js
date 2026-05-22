@@ -49,7 +49,7 @@ function listReports(req, res) {
 
 function getReport(req, res) {
   const data = reportStore.get(req.params.id);
-  if (!data) return res.status(404).json({ error: 'Report not found or expired' });
+  if (!data) return res.status(404).json({ error: 'Report not found' });
   res.json(data);
 }
 
